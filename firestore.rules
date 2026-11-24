@@ -237,21 +237,41 @@ service cloud.firestore {
   function extraMember(uid) { return exists(/databases/$(database)/documents/profiles/$(uid)) && get(/databases/$(database)/documents/profiles/$(uid)).data.get('disabled',false)==false; }
 
   // Pronósticos gratuitos: sin saldo, apuestas, premios ni transferencias.
+
+  function validPredictionText(v,n) { return v is string && v.size() > 0 && v.size() <= n; }
+  function validPredictionOptions(o) {
+    return o is list && o.size() >= 2 && o.size() <= 6 && o.toSet().size() == o.size() &&
+      validPredictionText(o[0],80) && validPredictionText(o[1],80) &&
+      (o.size() < 3 || validPredictionText(o[2],80)) &&
+      (o.size() < 4 || validPredictionText(o[3],80)) &&
+      (o.size() < 5 || validPredictionText(o[4],80)) &&
+      (o.size() < 6 || validPredictionText(o[5],80));
+  }
+  function validPredictionChoice(m,c) {
+    let o = m.get('options',[]);
+    return o.size() >= 2 ?
+      (c in ['o0','o1'] || (o.size() >= 3 && c == 'o2') ||
+       (o.size() >= 4 && c == 'o3') || (o.size() >= 5 && c == 'o4') ||
+       (o.size() >= 6 && c == 'o5')) : c in ['home','draw','away'];
+  }
   match /predictionMatches/{id} {
     allow read: if member();
     allow create: if admin() &&
-      request.resource.data.keys().hasAll(['league','home','away','kickoff','result','createdAt']) &&
-      request.resource.data.keys().hasOnly(['league','home','away','kickoff','result','createdAt']) &&
-      request.resource.data.league is string && request.resource.data.league.size() > 0 && request.resource.data.league.size() <= 80 &&
-      request.resource.data.home is string && request.resource.data.home.size() > 0 && request.resource.data.home.size() <= 80 &&
-      request.resource.data.away is string && request.resource.data.away.size() > 0 && request.resource.data.away.size() <= 80 &&
-      request.resource.data.home != request.resource.data.away &&
+      request.resource.data.keys().hasAll(['sport','league','title','question','options','kickoff','source','result','createdAt']) &&
+      request.resource.data.keys().hasOnly(['sport','league','title','question','options','kickoff','source','result','createdAt']) &&
+      validPredictionText(request.resource.data.sport,50) &&
+      validPredictionText(request.resource.data.league,80) &&
+      validPredictionText(request.resource.data.title,140) &&
+      validPredictionText(request.resource.data.question,180) &&
+      validPredictionOptions(request.resource.data.options) &&
+      request.resource.data.source is string && request.resource.data.source.size() <= 500 &&
+      (request.resource.data.source == '' || request.resource.data.source.matches('https://.*')) &&
       request.resource.data.kickoff is timestamp && request.resource.data.kickoff > request.time &&
       request.resource.data.result == null && request.resource.data.createdAt == request.time;
     allow update: if admin() && resource.data.result == null &&
       resource.data.kickoff <= request.time &&
       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['result','resolvedAt']) &&
-      request.resource.data.result in ['home','draw','away','cancelled'] &&
+      (request.resource.data.result == 'cancelled' || validPredictionChoice(resource.data,request.resource.data.result)) &&
       request.resource.data.resolvedAt == request.time;
     allow delete: if false;
   }
@@ -262,8 +282,9 @@ service cloud.firestore {
       p.keys().hasOnly(['matchId','uid','choice','updatedAt']) &&
       p.uid == request.auth.uid && p.matchId is string &&
       id == p.matchId + '_' + request.auth.uid &&
-      p.choice in ['home','draw','away'] && p.updatedAt == request.time &&
-      exists(matchPath) && get(matchPath).data.result == null &&
+      p.updatedAt == request.time && exists(matchPath) &&
+      get(matchPath).data.result == null &&
+      validPredictionChoice(get(matchPath).data,p.choice) &&
       request.time < get(matchPath).data.kickoff;
   }
   match /predictionEntries/{id} {
@@ -274,6 +295,7 @@ service cloud.firestore {
       validPrediction(id);
     allow delete: if false;
   }
+
   match /personalExtras/{uid} {
     allow read: if member() && request.auth.uid == uid;
     allow create,update: if member() && request.auth.uid == uid &&
