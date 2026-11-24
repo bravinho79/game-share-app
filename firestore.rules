@@ -1,0 +1,177 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{database}/documents {
+  // Sustituir exactamente este UID por el del propietario (README).
+  function admin() { return request.auth != null && request.auth.uid == 'kMn151Uv3GP2nnfkZXl5FwKxhsy2'; }
+  function signed() { return request.auth != null; }
+  function me() { return get(/databases/$(database)/documents/profiles/$(request.auth.uid)); }
+  function member() { return signed() && (admin() || (exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) && me().data.get('disabled', false) == false)); }
+  function profileKeys(){return ['displayName','avatar','bio','accent','joinedAt','inviteCode','disabled','points','lastReward'];}
+  function validProfile(d){return d.keys().hasOnly(profileKeys()) && d.keys().hasAll(profileKeys()) && d.displayName is string && d.displayName.size()>0 && d.displayName.size()<=45 && d.avatar is string && d.avatar.size()<=800 && d.bio is string && d.bio.size()<=240 && d.accent in ['violet','blue','green','pink','orange'] && d.disabled == false && d.points == 0 && d.lastReward == '' && d.joinedAt == request.time && d.inviteCode is string;}
+  function validBgImage(s) { return s is string && s.size() <= 90000 && (s.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+') || s.matches('[.]/assets/memes/meme-[1-5][.]jpg')); }
+  function validSectionImage(i) { return i is map && i.keys().hasAll(['src','section','position']) && i.keys().hasOnly(['src','section','position']) && validBgImage(i.src) && i.section in ['library','mine','trades','chat','profile','admin'] && i.position in ['top','middle','bottom']; }
+  match /settings/sectionImages {
+    allow read: if member();
+    allow create, update: if admin() && request.resource.data.keys().hasAll(['enabled','images','updatedAt']) && request.resource.data.keys().hasOnly(['enabled','images','updatedAt']) && request.resource.data.enabled is bool && request.resource.data.images is list && request.resource.data.images.size() <= 8 && request.resource.data.updatedAt == request.time
+      && (request.resource.data.images.size() <= 0 || validSectionImage(request.resource.data.images[0]))
+      && (request.resource.data.images.size() <= 1 || validSectionImage(request.resource.data.images[1]))
+      && (request.resource.data.images.size() <= 2 || validSectionImage(request.resource.data.images[2]))
+      && (request.resource.data.images.size() <= 3 || validSectionImage(request.resource.data.images[3]))
+      && (request.resource.data.images.size() <= 4 || validSectionImage(request.resource.data.images[4]))
+      && (request.resource.data.images.size() <= 5 || validSectionImage(request.resource.data.images[5]))
+      && (request.resource.data.images.size() <= 6 || validSectionImage(request.resource.data.images[6]))
+      && (request.resource.data.images.size() <= 7 || validSectionImage(request.resource.data.images[7]))
+      ;
+    allow delete: if false;
+  }
+  match /settings/announcement {
+    allow read: if member();
+    allow create, update: if admin() &&
+      request.resource.data.keys().hasAll(['text','visible','updatedAt']) &&
+      request.resource.data.keys().hasOnly(['text','visible','updatedAt']) &&
+      request.resource.data.text is string && request.resource.data.text.size() <= 500 &&
+      request.resource.data.visible is bool &&
+      (!request.resource.data.visible || request.resource.data.text.size() > 0) &&
+      request.resource.data.updatedAt == request.time;
+    allow delete: if false;
+  }
+  match /invites/{code} {
+   allow get: if signed();
+   allow list: if admin();
+   allow create: if admin() && code.size()>=32 && request.resource.data.keys().hasOnly(['claimedBy','createdAt','note']) && request.resource.data.claimedBy == null && request.resource.data.createdAt == request.time && request.resource.data.note is string && request.resource.data.note.size()<=80;
+   allow update: if admin() || (signed() && resource.data.claimedBy == null && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedBy']) && request.resource.data.claimedBy == request.auth.uid && getAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.inviteCode == code);
+   allow delete: if admin() && resource.data.claimedBy == null;
+  }
+  match /profiles/{uid} {
+   allow read: if admin() || (signed() && uid == request.auth.uid) || member();
+   allow create: if (admin() && request.resource.data.keys().hasOnly(profileKeys()) && request.resource.data.keys().hasAll(profileKeys())) || (signed() && uid == request.auth.uid && validProfile(request.resource.data) && (
+     (admin() && request.resource.data.inviteCode == 'CREATOR') ||
+     (request.resource.data.inviteCode.size() >= 32 && exists(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)) &&
+      get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.claimedBy == null &&
+      getAfter(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.claimedBy == uid)
+    ));
+   // Los perfiles antiguos pueden tener campos ausentes; validar solo los campos modificados.
+   allow update: if admin() || (member() && uid == request.auth.uid &&
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','avatar','bio','accent']) &&
+      (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['displayName']) || (request.resource.data.displayName is string && request.resource.data.displayName.size()>0 && request.resource.data.displayName.size()<=45)) &&
+      (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['avatar']) || (request.resource.data.avatar is string && request.resource.data.avatar.size()<=800)) &&
+      (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['bio']) || (request.resource.data.bio is string && request.resource.data.bio.size()<=240)) &&
+      (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['accent']) || request.resource.data.accent in ['violet','blue','green','pink','orange']));
+   allow delete: if false;
+  }
+  // Avatar comprimido: documento independiente para no superar el límite de perfil.
+  match /avatars/{uid} {
+   allow read: if member();
+   allow create, update: if member() && request.auth.uid == uid &&
+     request.resource.data.keys().hasOnly(['image','updatedAt']) &&
+     request.resource.data.keys().hasAll(['image','updatedAt']) &&
+     request.resource.data.image is string &&
+     request.resource.data.image.size() <= 65000 &&
+     request.resource.data.image.matches('data:image/webp;base64,[A-Za-z0-9+/=]+') &&
+     request.resource.data.updatedAt == request.time;
+   allow delete: if member() && request.auth.uid == uid;
+  }
+  match /requests/{uid} {
+   allow get: if admin() || (signed() && uid == request.auth.uid);
+   allow list: if admin();
+   allow create: if signed() && uid == request.auth.uid && request.resource.data.keys().hasOnly(['name','email','requestedAt']) && request.resource.data.name is string && request.resource.data.name.size()<=80 && request.resource.data.email is string && request.resource.data.email.size()<=150 && request.resource.data.requestedAt == request.time;
+   allow update,delete: if admin();
+  }
+  function requestLoanAllowed(id) {
+    let l = request.resource.data.loan;
+    let path = /databases/$(database)/documents/tradeRequests/$(l.requestId);
+    let before = get(path).data;
+    let after = getAfter(path).data;
+    return member() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['loan']) &&
+      resource.data.get('loan', null) == null && resource.data.get('available', true) == true &&
+      l.keys().hasOnly(['borrower','borrowerId','start','due','requestId']) && l.keys().hasAll(['borrower','borrowerId','start','due','requestId']) &&
+      l.borrower is string && l.borrower.size() > 0 && l.borrower.size() <= 80 &&
+      before.status == 'pending' && after.status == 'accepted' && before.ownerId == request.auth.uid &&
+      l.start == after.start && l.due == after.due &&
+      ((before.gameId == id && resource.data.ownerId == before.ownerId && l.borrowerId == before.fromId) ||
+       (before.kind == 'exchange' && before.offeredGameId == id && resource.data.ownerId == before.fromId && l.borrowerId == before.ownerId));
+  }
+  match /games/{id} {
+   allow update: if member() && request.resource.data.get('loan',null) is map && request.resource.data.loan.get('requestId','') is string && request.resource.data.loan.get('requestId','') != '' && requestLoanAllowed(id);
+   allow read: if member();
+   allow create: if member() && request.resource.data.keys().hasOnly(['name','platform','ownerId','ownerName','image','loan','createdAt','available']) && request.resource.data.keys().hasAll(['name','platform','ownerId','ownerName','image','loan','createdAt','available']) && request.resource.data.ownerId == request.auth.uid && request.resource.data.ownerName is string && request.resource.data.ownerName.size()<=120 && request.resource.data.name is string && request.resource.data.name.size()>0 && request.resource.data.name.size()<=120 && request.resource.data.platform is string && request.resource.data.platform.size()<=50 && request.resource.data.image is string && request.resource.data.image.size()<=600000 && request.resource.data.loan == null && request.resource.data.available is bool && request.resource.data.createdAt == request.time;
+   allow update: if admin() || (member() && resource.data.ownerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','platform','image','available']) && request.resource.data.name is string && request.resource.data.name.size()>0 && request.resource.data.name.size()<=120 && request.resource.data.platform is string && request.resource.data.platform.size()<=50 && request.resource.data.image is string && request.resource.data.image.size()<=600000 && request.resource.data.available is bool) || (member() && resource.data.ownerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['loan','available']) && (request.resource.data.loan == null || (request.resource.data.loan is map && request.resource.data.loan.keys().hasOnly(['borrower','borrowerId','start','due']) && request.resource.data.loan.borrowerId is string && request.resource.data.loan.borrowerId.size()>0 && request.resource.data.loan.borrowerId.size()<=128 && request.resource.data.loan.borrower is string && request.resource.data.loan.borrower.size()>0 && request.resource.data.loan.borrower.size()<=80 && request.resource.data.loan.start is string && request.resource.data.loan.due is string && request.resource.data.loan.due >= request.resource.data.loan.start)));
+   allow delete: if admin() || (member() && resource.data.ownerId == request.auth.uid);
+  }
+  match /history/{id} {
+   allow read: if member();
+   allow create: if member() && (request.resource.data.ownerId == request.auth.uid || admin()) && request.resource.data.keys().hasOnly(['gameName','ownerId','ownerName','borrower','borrowerId','start','due','returned','returnedAt']) && request.resource.data.returnedAt == request.time;
+   allow update,delete: if admin();
+  }
+  match /chat/{id} {
+   allow read: if member();
+   allow create: if member() && request.resource.data.keys().hasOnly(['uid','name','text','createdAt']) && request.resource.data.uid == request.auth.uid && request.resource.data.name is string && request.resource.data.name.size()>0 && request.resource.data.name.size()<=80 && request.resource.data.text is string && request.resource.data.text.size()>0 && request.resource.data.text.size()<=280 && request.resource.data.createdAt == request.time;
+   allow update: if false;
+   allow delete: if admin();
+  }
+  // Puntuación recreativa para el plan Spark. No valida la respuesta en el servidor.
+  match /dailyScores/{id} {
+   allow read: if member();
+   allow create: if member() && id == request.auth.uid + '_' + request.resource.data.day &&
+     request.resource.data.keys().hasOnly(['uid','day','points','createdAt']) &&
+     request.resource.data.keys().hasAll(['uid','day','points','createdAt']) &&
+     request.resource.data.uid == request.auth.uid &&
+     request.resource.data.day is string && request.resource.data.day.size() == 10 &&
+     request.resource.data.points == 10 && request.resource.data.createdAt == request.time;
+   allow update, delete: if false;
+  }
+  // Las recompensas se escriben exclusivamente desde Cloud Functions (Admin SDK).
+  match /rewards/{id} {
+   allow read: if member();
+   allow write: if false;
+  }
+
+  // Añadir dentro de match /databases/{database}/documents
+  match /tradeRequests/{id} {
+    allow read: if member() && resource.data.ownerId == request.auth.uid;
+    allow read: if member() && resource.data.fromId == request.auth.uid;
+    allow create: if member() &&
+      request.resource.data.keys().hasOnly(['kind','gameId','gameName','offeredGameId','offeredGameName','ownerId','fromId','fromName','status','createdAt']) &&
+      request.resource.data.keys().hasAll(['kind','gameId','gameName','ownerId','fromId','fromName','status','createdAt']) &&
+      request.resource.data.kind in ['loan','exchange'] &&
+      request.resource.data.fromId == request.auth.uid &&
+      request.resource.data.ownerId != request.auth.uid &&
+      request.resource.data.status == 'pending' &&
+      request.resource.data.gameId is string &&
+      request.resource.data.gameName is string &&
+      request.resource.data.gameName.size() <= 120 &&
+      request.resource.data.fromName is string &&
+      request.resource.data.fromName.size() <= 80 &&
+      request.resource.data.createdAt == request.time &&
+      exists(/databases/$(database)/documents/games/$(request.resource.data.gameId)) &&
+      get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.ownerId == request.resource.data.ownerId &&
+      get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.get('available', true) == true &&
+      get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.get('loan', null) == null &&
+      (request.resource.data.kind == 'loan' || (
+        request.resource.data.keys().hasAll(['offeredGameId','offeredGameName']) &&
+        request.resource.data.offeredGameId is string &&
+        request.resource.data.offeredGameName is string &&
+        request.resource.data.offeredGameName.size() <= 120 &&
+        exists(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)) &&
+        get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.ownerId == request.auth.uid &&
+        get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.get('available', true) == true &&
+        get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.get('loan', null) == null
+      ));
+    allow update: if member() &&
+      resource.data.ownerId == request.auth.uid &&
+      resource.data.status == 'pending' &&
+      ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) && request.resource.data.status == 'rejected') ||
+       (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','start','due']) &&
+        request.resource.data.status == 'accepted' && request.resource.data.start is string && request.resource.data.due is string &&
+        request.resource.data.start.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}') && request.resource.data.due.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}') &&
+        request.resource.data.due > request.resource.data.start &&
+        getAfter(/databases/$(database)/documents/games/$(resource.data.gameId)).data.loan.requestId == id &&
+        getAfter(/databases/$(database)/documents/games/$(resource.data.gameId)).data.loan.borrowerId == resource.data.fromId &&
+        (resource.data.kind == 'loan' || (resource.data.kind == 'exchange' &&
+          getAfter(/databases/$(database)/documents/games/$(resource.data.offeredGameId)).data.loan.requestId == id &&
+          getAfter(/databases/$(database)/documents/games/$(resource.data.offeredGameId)).data.loan.borrowerId == resource.data.ownerId))));
+    allow delete: if false;
+  }
+
+ }
+}

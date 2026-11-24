@@ -1,0 +1,399 @@
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
+import {getAuth,GoogleAuthProvider,signInWithPopup,signInWithRedirect,getRedirectResult,onAuthStateChanged,signOut,signInWithEmailAndPassword,createUserWithEmailAndPassword} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import {getFirestore,collection,doc,addDoc,setDoc,getDoc,updateDoc,deleteDoc,onSnapshot,query,orderBy,limit,where,serverTimestamp,runTransaction,writeBatch} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
+import {firebaseConfig, creatorUid} from './firebase-config.js';
+import {getFunctions,httpsCallable} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-functions.js';
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const today=()=>new Date().toISOString().slice(0,10);let auth,db,functions,user=null,games=[],history=[],messages=[],unsubs=[],accessUnsub=null,selected=null,onlyMine=false,profile=null,isAdmin=false,active=false,adminUnsubs=[],members=[],requests=[],invites=[],avatarData='',avatarUnsub=null,dailyScores=[],tradeRequests=[];
+const configured=!firebaseConfig.apiKey.includes('PEGA_AQUI')&&!firebaseConfig.projectId.includes('TU_PROYECTO');
+let toastTimer;function toast(s){const el=$('#toast');el.textContent=s;el.classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.add('hidden'),4500);const d=document.querySelector('dialog[open]');if(d){let notice=d.querySelector('.dialog-notice');if(!notice){notice=document.createElement('p');notice.className='dialog-notice';notice.setAttribute('role','status');d.append(notice)}notice.textContent=s;}}
+function error(e){console.error(e);const msg=e?.code==='permission-denied'?'Firebase ha rechazado el cambio: comprueba los permisos y las reglas.':'Error: '+(e?.message||e);toast(msg);const d=document.querySelector('dialog[open]');if(d){let el=d.querySelector('.form-error');if(!el){el=document.createElement('p');el.className='form-error';el.setAttribute('role','alert');d.append(el)}el.textContent=msg}}
+function defaultProfile(u,code){return {displayName:(u.email?.split('@')[0]||'Jugador').slice(0,45),avatar:(u.photoURL||'').slice(0,800),bio:'',accent:'violet',joinedAt:serverTimestamp(),inviteCode:code,disabled:false,points:0,lastReward:''}}
+function stopData(){resetBackground();resetAnnouncement();if(avatarUnsub){avatarUnsub();avatarUnsub=null}avatarData='';unsubs.forEach(f=>f());unsubs=[];adminUnsubs.forEach(f=>f());adminUnsubs=[];games=[];history=[];messages=[];members=[];dailyScores=[];tradeRequests=[];requests=[];invites=[],avatarData='',avatarUnsub=null;active=false;render();renderChat()}
+function startData(){if(unsubs.length)return;
+ unsubs.push(onSnapshot(doc(db,"settings","sectionImages"),snap=>renderBackground(snap.exists()?snap.data():null),e=>{resetBackground();error(e)}));
+ unsubs.push(onSnapshot(doc(db,"settings","announcement"),s=>renderAnnouncement(s.exists()?s.data():null),error));
+ unsubs.push(onSnapshot(query(collection(db,'games'),orderBy('createdAt','desc')),s=>{games=s.docs.map(d=>({id:d.id,...d.data()}));render();renderMine()},error));
+ unsubs.push(onSnapshot(query(collection(db,'history'),orderBy('returnedAt','desc')),s=>{history=s.docs.map(d=>({id:d.id,...d.data()}))},error));
+ unsubs.push(onSnapshot(query(collection(db,'chat'),orderBy('createdAt','desc'),limit(100)),s=>{messages=s.docs.map(d=>({id:d.id,...d.data()})).reverse();renderChat()},error));
+ const tradeLists={fromId:[],ownerId:[]};for(const field of ['fromId','ownerId'])unsubs.push(onSnapshot(query(collection(db,'tradeRequests'),where(field,'==',user.uid)),snap=>{tradeLists[field]=snap.docs.map(d=>({id:d.id,...d.data()}));tradeRequests=[...new Map(Object.values(tradeLists).flat().map(t=>[t.id,t])).values()];renderTrades();render()},error));
+ unsubs.push(onSnapshot(collection(db,'profiles'),s=>{members=s.docs.map(d=>({uid:d.id,...d.data()}));renderRanking();populateBorrowers();render();renderMine();renderChat();if(isAdmin)renderAdmin()},error));
+ if(isAdmin){adminUnsubs.push(onSnapshot(collection(db,'requests'),s=>{requests=s.docs.map(d=>({uid:d.id,...d.data()}));renderAdmin()},error));adminUnsubs.push(onSnapshot(collection(db,'invites'),s=>{invites=s.docs.map(d=>({code:d.id,...d.data()}));renderAdmin()},error))}
+}
+async function signedIn(u){if(accessUnsub){accessUnsub();accessUnsub=null}stopData();user=u;profile=null;isAdmin=!!u&&creatorUid!=='PEGA_AQUI_TU_UID'&&u.uid===creatorUid;
+ $('#who').textContent=u?'Mi cuenta':'Sin conectar';$('#login').classList.toggle('hidden',!!u);$('#emailLogin').classList.toggle('hidden',!!u);$('#logout').classList.toggle('hidden',!u);
+ $('#myProfile').classList.add('hidden');$('#adminSection').classList.add('hidden');$('#gate').classList.add('hidden');$('#privateApp').classList.add('hidden');$('#chatInput').disabled=true;$('#chatSend').disabled=true;
+ if(!u)return;
+ if(isAdmin){try{const ref=doc(db,'profiles',u.uid);if(!(await getDoc(ref)).exists())await setDoc(ref,defaultProfile(u,'CREATOR'))}catch(e){error(e)}}
+ accessUnsub=onSnapshot(doc(db,'profiles',u.uid),async snap=>{
+  profile=snap.exists()?{uid:snap.id,...snap.data()}:null;const allowed=!!profile&&profile.disabled!==true;const wasActive=active;
+  if(!allowed&&wasActive)stopData();active=allowed;
+  $('#gate').classList.toggle('hidden',allowed);$('#privateApp').classList.toggle('hidden',!allowed);$('#myProfile').classList.toggle('hidden',!allowed);
+  $('#adminSection').classList.toggle('hidden',!(allowed&&isAdmin));if(allowed)document.querySelectorAll('.gs-nav button[data-pane=admin]').forEach(b=>b.hidden=!isAdmin);$('#chatInput').disabled=!allowed;$('#chatSend').disabled=!allowed;
+  $('#gate').querySelector('h2').textContent=profile?.disabled?'Cuenta desactivada':'Activación de GameShare';
+  $('#gate').querySelector('p').textContent=profile?.disabled?'El administrador ha desactivado esta cuenta.': 'Introduce tu código personal o espera a que el creador apruebe tu solicitud.';
+  $('#inviteForm').classList.toggle('hidden',!!profile?.disabled);
+  if(allowed){$('#who').textContent=profile.displayName+(isAdmin?' · Creador':'');$('#myProfile').textContent='Mi perfil';const colors={violet:'#b59bff',blue:'#6daaff',green:'#70dba9',pink:'#ff95c6',orange:'#ffb573'};document.documentElement.style.setProperty('--accent','#5a9ef6');startData();renderRanking();updateProfileUI();if(!avatarUnsub)avatarUnsub=onSnapshot(doc(db,'avatars',u.uid),s=>{avatarData=s.exists()?s.data().image:'';updateProfileUI()},error);}
+  else if(!profile){try{const req=doc(db,'requests',u.uid);if(!(await getDoc(req)).exists())await setDoc(req,{name:(u.email?.split('@')[0]||'Jugador').slice(0,80),email:(u.email||'').slice(0,150),requestedAt:serverTimestamp()})}catch(e){error(e)}}
+ },error);
+}
+if(!configured){$('#setup').classList.remove('hidden');$('#login').disabled=true;$('#privateApp').classList.add('hidden')}
+else{const app=initializeApp(firebaseConfig);auth=getAuth(app);db=getFirestore(app);functions=getFunctions(app,'europe-west1');getRedirectResult(auth).catch(error);onAuthStateChanged(auth,u=>signedIn(u).catch(error))}
+$('#login').onclick=async()=>{if(!auth)return;try{await signInWithPopup(auth,new GoogleAuthProvider())}catch(e){if(['auth/popup-blocked','auth/operation-not-supported-in-this-environment'].includes(e.code))await signInWithRedirect(auth,new GoogleAuthProvider());else error(e)}};
+$('#logout').onclick=()=>signOut(auth).catch(error);
+$('#emailLogin').onclick=()=>$('#authDialog').showModal();
+$('#emailAuthForm').onsubmit=async e=>{e.preventDefault();const b=$('#emailAuthForm button[type="submit"]');b.disabled=true;try{await signInWithEmailAndPassword(auth,$('#authEmail').value.trim(),$('#authPassword').value);$('#authDialog').close();$('#authPassword').value=''}catch(err){error(err)}finally{b.disabled=false}};
+$('#registerEmail').onclick=async()=>{const email=$('#authEmail').value.trim(),password=$('#authPassword').value;if(!email||password.length<6)return toast('Introduce un correo válido y una contraseña de al menos 6 caracteres');const b=$('#registerEmail');b.disabled=true;try{await createUserWithEmailAndPassword(auth,email,password);$('#authDialog').close();$('#authPassword').value='';toast('Cuenta creada. Necesitas activación para acceder a GameShare.')}catch(err){error(err)}finally{b.disabled=false}};
+
+// Mostrar solo el alias editable del perfil, nunca el nombre completo de Google guardado en juegos antiguos.
+function publicUsername(uid){const member=members.find(m=>m.uid===uid);return (uid===user?.uid?profile?.displayName?.trim():null)||member?.displayName?.trim()||'Usuario'}
+const late=g=>g.loan?.due<today();
+const dayDiff=(a,b)=>Math.round((Date.parse(b+'T00:00:00Z')-Date.parse(a+'T00:00:00Z'))/86400000);
+// Bromas sobre el retraso: no son sanciones, ni afectan a la cuenta del usuario.
+function warningFor(days,borrower){
+ if(days<=0)return '';
+ const who=esc(borrower||'La persona que lo tiene');
+ const tier=days>=30?4:days>=15?3:days>=7?2:1;
+ const messages={
+  1:`${who} ha comenzado a negociar con el calendario. El calendario no acepta sobornos.`,
+  2:`${who} lleva tantos días de retraso que ya hay un cartel de DESAPARECIDO con la portada del juego.`,
+  3:`Se ha abierto una investigación: ${who} es la última persona que vio el juego con vida.`,
+  4:`El juego figura en el testamento de ${who}. Sus herederos tampoco piensan devolverlo.`
+ };
+ const labels={1:'Aviso amistoso',2:'Advertencia por tardón',3:'Alerta de préstamo eterno',4:'Emergencia arqueológica'};
+ return `<aside class="roast roast-${tier}" aria-label="Advertencia humorística de retraso"><span class="roast-title">⚠ ${labels[tier]} · ${days} día${days===1?'':'s'} de retraso</span><p>${messages[tier]}</p><span class="roast-note">Mensaje de parodia · Sin penalizaciones reales</span></aside>`;
+}
+
+function borrowerName(loan){return loan?.borrowerId?publicUsername(loan.borrowerId):loan?.borrower||'Usuario'}
+function populateBorrowers(){const select=$('#borrowerUser');if(!select)return;const current=select.value;const eligible=members.filter(m=>!m.disabled&&m.uid!==user?.uid).sort((a,b)=>(a.displayName||'').localeCompare(b.displayName||'','es'));select.innerHTML='<option value="">Selecciona un usuario</option>'+eligible.map(m=>`<option value="${esc(m.uid)}">${esc(publicUsername(m.uid))}</option>`).join('');if(eligible.some(m=>m.uid===current))select.value=current;}
+const loanDetails=g=>{if(!g.loan)return '';const l=g.loan,days=Math.max(1,dayDiff(l.start,l.due)),elapsed=Math.max(0,dayDiff(l.start,today())),remaining=dayDiff(today(),l.due),pct=Math.min(100,Math.round(elapsed/days*100));return `<div class="loan-info"><div><b>Prestado a:</b> ${esc(borrowerName(l))}</div><div><b>Entregado:</b> ${esc(l.start)}</div><div><b>Devolución prevista:</b> ${esc(l.due)}</div><div><b>Duración acordada:</b> ${days} día${days===1?'':'s'}</div><div><b>Tiempo transcurrido:</b> ${elapsed} día${elapsed===1?'':'s'}</div><div class="loan-progress"><span style="width:${pct}%" class="${remaining<0?'overdue':''}"></span></div><div class="${remaining<0?'late-text':'muted'}">${remaining<0?'Retraso: '+Math.abs(remaining)+' día(s)':remaining===0?'Se devuelve hoy':'Quedan '+remaining+' día(s)'}</div>${warningFor(-remaining,borrowerName(l))}</div>`};
+function render(){renderAdminStats();const term=$('#query').value.toLowerCase(),platform=$('#platformFilter').value,status=$('#statusFilter').value;const visible=games.filter(g=>(g.name+' '+publicUsername(g.ownerId)).toLowerCase().includes(term)&&(!platform||g.platform===platform)&&(!onlyMine||g.ownerId===user?.uid)&&(!status||(status==='late'?late(g):status==='borrowed'?!!g.loan:status==='unavailable'?g.available===false:!g.loan&&g.available!==false)));
+ $('#total').textContent=games.length;$('#available').textContent=games.filter(g=>!g.loan&&g.available!==false).length;$('#borrowed').textContent=games.filter(g=>!!g.loan).length;
+ const platforms=[...new Set(games.map(g=>g.platform))].sort();$('#platformFilter').innerHTML='<option value="">Todas las plataformas</option>'+platforms.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');$('#platformFilter').value=platform;
+ $('#games').innerHTML=!user?'<div class="empty">Entra con Google para ver la biblioteca compartida.</div>':visible.length?visible.map(g=>{const own=g.ownerId===user.uid;const canManage=own;return `<article class="game"><div class="cover">${g.image?`<img loading="lazy" referrerpolicy="no-referrer" src="${esc(g.image)}" alt="Portada de ${esc(g.name)}">`:'Sin portada'}</div><div class="body"><h3>${esc(g.name)}</h3><p class="muted">${esc(g.platform)} · De ${esc(publicUsername(g.ownerId))}</p><span class="status ${g.loan?(late(g)?'late':'out'):g.available===false?'unavailable':''}">${g.loan?(late(g)?'Devolución atrasada':'Prestado'):g.available===false?'No disponible':'Disponible'}</span>${g.loan?loanDetails(g):''}<div class="buttons">${canManage?(g.loan?`<button class="primary" data-act="return" data-id="${g.id}">Marcar devuelto</button>`:`<button class="primary" data-act="loan" data-id="${g.id}">Prestar</button>`)+`<button class="secondary" data-act="availability" data-id="${g.id}">${g.available===false?'Marcar disponible':'Marcar no disponible'}</button><button class="secondary" data-act="edit" data-id="${g.id}">Editar</button><button class="secondary" data-act="delete" data-id="${g.id}">Eliminar</button>`:(g.available!==false&&!g.loan?`<button class="primary" data-act="request" data-id="${g.id}">Pedir prestado</button><button class="secondary" data-act="trade" data-id="${g.id}">Proponer intercambio</button>`:'<span class="muted small">No disponible para solicitar</span>')}</div></div></article>`}).join(''):'<div class="empty">No hay juegos con estos filtros.</div>'}
+['query','platformFilter','statusFilter'].forEach(id=>$('#'+id).addEventListener('input',render));$('#mine').onclick=()=>{onlyMine=!onlyMine;$('#mine').textContent='Solo mis juegos: '+(onlyMine?'sí':'no');render()};
+$('#add').onclick=()=>active?$('#addDialog').showModal():toast('Inicia sesión para añadir juegos');document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>$('#'+b.dataset.close).close());
+$('#addForm').onsubmit=async e=>{e.preventDefault();if(!user)return;const btn=$('#addForm button[type="submit"]');btn.disabled=true;try{let image=$('#image').value.trim();const file=$('#file').files[0];if(file)image=await compressCover(file);if(image.length>600000)throw Error('La portada es demasiado grande');await addDoc(collection(db,'games'),{name:$('#name').value.trim(),platform:$('#platform').value,ownerId:user.uid,ownerName:profile?.displayName||'Usuario',image,loan:null,available:$('#gameAvailability').value==='available',createdAt:serverTimestamp()});$('#addForm').reset();$('#results').innerHTML='';updateCoverPreview('image');$('#addDialog').close();toast('Juego añadido')}catch(e){error(e)}finally{btn.disabled=false}};
+$('#games').onclick=async e=>{const b=e.target.closest('[data-act]');if(!b||!user||!active)return;const g=games.find(x=>x.id===b.dataset.id);if(!g)return;
+ if(b.dataset.act==='request'||b.dataset.act==='trade'){
+  if(g.ownerId===user.uid)return toast('No puedes solicitar tu propio juego');
+  if(g.loan||g.available===false)return toast('Este juego no está disponible');
+  if(b.dataset.act==='trade'){openTradeOffer(g);return}
+  try{
+   if(tradeRequests.some(t=>t.kind==='loan'&&t.gameId===g.id&&t.fromId===user.uid&&t.status==='pending'))return toast('Ya has solicitado este juego');
+   await addDoc(collection(db,'tradeRequests'),{kind:'loan',gameId:g.id,gameName:g.name,ownerId:g.ownerId,fromId:user.uid,fromName:publicUsername(user.uid),status:'pending',createdAt:serverTimestamp()});
+   toast('Solicitud enviada al propietario');
+  }catch(err){error(err)}
+  return;
+ }
+ if(g.ownerId!==user.uid)return;selected=g;if(b.dataset.act==='edit'){$('#editName').value=g.name;if($('#editCoverFile'))$('#editCoverFile').value='';$('#editPlatform').value=g.platform;$('#editImage').value=(g.image||'').startsWith('data:')?'':(g.image||'');updateCoverPreview('editImage');$('#editAvailability').value=g.available===false?'unavailable':'available';$('#editSgdbSearch').value=g.name;$('#editResults').innerHTML='';$('#editDialog').showModal()}else if(b.dataset.act==='availability'){if(g.loan)return toast('Primero registra la devolución del préstamo');try{await updateDoc(doc(db,'games',g.id),{available:g.available===false});toast('Disponibilidad actualizada')}catch(err){error(err)}}else if(b.dataset.act==='loan'){if(g.available===false)return toast('Marca el juego como disponible antes de prestarlo');$('#loanTitle').textContent=g.name;populateBorrowers();$('#borrowerUser').value='';$('#start').value=today();$('#due').value='';$('#loanDialog').showModal()}else if(b.dataset.act==='delete'){if(!confirm('¿Eliminar '+g.name+'?'))return;try{await deleteDoc(doc(db,'games',g.id));toast('Juego eliminado')}catch(e){error(e)}}else if(b.dataset.act==='return'){try{await runTransaction(db,async tx=>{const ref=doc(db,'games',g.id);const snap=await tx.get(ref);if(!snap.exists()||!snap.data().loan)throw Error('El préstamo ya está devuelto');const current=snap.data();tx.set(doc(collection(db,'history')),{gameName:current.name,ownerId:current.ownerId,ownerName:publicUsername(current.ownerId),borrower:current.loan.borrower,borrowerId:current.loan.borrowerId,start:current.loan.start,due:current.loan.due,returned:today(),returnedAt:serverTimestamp()});tx.update(ref,{loan:null});});toast('Devolución registrada')}catch(e){error(e)}}};
+$('#loanForm').onsubmit=async e=>{e.preventDefault();if(!selected||!user)return;const start=$('#start').value,due=$('#due').value;if(!start||!due)return toast('Selecciona las dos fechas');if(due<start)return toast('La devolución no puede ser anterior a la entrega');const borrowerId=$('#borrowerUser').value;const borrower=members.find(m=>m.uid===borrowerId&&!m.disabled);if(!borrower||borrower.uid===user.uid)return toast('Selecciona un usuario activo distinto de ti');try{await runTransaction(db,async tx=>{const ref=doc(db,'games',selected.id);const snap=await tx.get(ref);if(!snap.exists()||snap.data().ownerId!==user.uid||snap.data().loan||snap.data().available===false)throw Error('El juego ya no está disponible para prestar');tx.update(ref,{loan:{borrowerId:borrower.uid,borrower:publicUsername(borrower.uid),start,due}})});$('#loanDialog').close();toast('Préstamo guardado')}catch(e){error(e)}};
+$('#history').onclick=()=>{if(!user)return toast('Inicia sesión');$('#historyList').innerHTML=history.length?history.map(h=>`<div style="padding:12px 0;border-bottom:1px solid #36435a"><b>${esc(h.gameName)}</b><p class="muted small">${esc(publicUsername(h.ownerId))} → ${esc(borrowerName(h))}<br>Entrega: ${esc(h.start)} · Prevista: ${esc(h.due)} · Devuelto: ${esc(h.returned)} · Duración real: ${Math.max(0,dayDiff(h.start,h.returned))} días${dayDiff(h.due,h.returned)>0?`<br><span class="history-late">Devuelto con ${dayDiff(h.due,h.returned)} día(s) de retraso. El calendario no olvida.</span>`:''}</p></div>`).join(''):'<p class="muted">Todavía no hay devoluciones.</p>';$('#historyDialog').showModal()};
+// Ordenación por relevancia del título.
+const ROMAN_NUMBERS={i:'1',ii:'2',iii:'3',iv:'4',v:'5',vi:'6',vii:'7',viii:'8',ix:'9',x:'10',xi:'11',xii:'12',xiii:'13',xiv:'14',xv:'15',xvi:'16'};
+function normalizeGameName(value){
+ return String(value||'').normalize('NFKD').toLowerCase().replace(/[\u0300-\u036f]/g,'')
+  .replace(/[’‘`´]/g,"'").replace(/&/g,' and ').replace(/[^a-z0-9]+/g,' ')
+  .trim().split(/\s+/).filter(Boolean).map(t=>ROMAN_NUMBERS[t]||t).join(' ');
+}
+const gameTokens=value=>normalizeGameName(value).split(' ').filter(Boolean);
+const commonWords=new Set(['the','a','an','of','and','edition','edicion','game','video','videojuego','remastered','remaster','complete','ultimate','deluxe','standard']);
+function gameScore(game,query){
+ const title=normalizeGameName(game.name),wanted=normalizeGameName(query);
+ if(!title||!wanted)return -Infinity;
+ if(title===wanted)return 100000;
+ const tt=gameTokens(game.name),qt=gameTokens(query),qset=new Set(qt),tset=new Set(tt);
+ const meaningful=qt.filter(t=>!commonWords.has(t));
+ const hits=meaningful.filter(t=>tset.has(t)).length;
+ const coverage=hits/Math.max(1,meaningful.length);
+ const titleCoverage=tt.filter(t=>qset.has(t)).length/tt.length;
+ const contains=title.includes(wanted);
+ const starts=title.startsWith(wanted+' ');
+ const missing=meaningful.length-hits;
+ const extras=tt.filter(t=>!qset.has(t)&&!commonWords.has(t)).length;
+ // Penalizar con fuerza coincidencias solo con la saga, pero no ocultarlas.
+ let score=coverage*6500+titleCoverage*2800+hits*320-missing*3100-extras*300;
+ if(contains)score+=2600;
+ if(starts)score+=1900;
+ if(qt.every(t=>tset.has(t)))score+=1700;
+ if(qt.length===1&&tt.length>1)score-=700;
+ // No permitir que la popularidad supere la relevancia del titulo.
+ score+=Math.min(80,Math.log1p(Math.max(0,game.added||0))*8);
+ return score;
+}
+function searchVariants(term){
+ const original=term.trim(),normalized=normalizeGameName(original);
+ const options=[original];
+ if(normalized!==original.toLowerCase())options.push(normalized);
+ const withoutNumeral=normalized.replace(/\b\d+\b/g,'').replace(/\s+/g,' ').trim();
+ if(withoutNumeral&&withoutNumeral!==normalized&&normalized.split(' ').length>=3)options.push(withoutNumeral);
+ return [...new Set(options.filter(Boolean))];
+}
+// Dirección pública del Worker tras desplegarlo (una sola configuración).
+const TGDB_WORKER_URL='https://gameshare-caratulas.gameshareapp.workers.dev';
+function tgdbArtwork(g,boxart){
+ const data=boxart?.data||{};
+ const found=data[String(g.id)]||data[g.id];const items=Array.isArray(found)?found:[];
+ const front=items.filter(i=>i&&i.type==='boxart'&&i.side==='front'&&i.filename);
+ const chosen=front.find(i=>/boxart\/front/i.test(i.filename||''))||front[0];
+ const base=boxart?.base_url?.original||boxart?.base_url?.large||'https://cdn.thegamesdb.net/images/original/';
+ return chosen?.filename?new URL(chosen.filename,base.endsWith('/')?base:base+'/').href:'';
+}
+async function tgdbSearch(term){
+ if(TGDB_WORKER_URL.includes('CAMBIA-ESTO'))throw Error('Configura la URL del Worker en app.js');
+ const u=new URL(TGDB_WORKER_URL);
+ u.searchParams.set('name',term);
+ const r=await fetch(u,{signal:AbortSignal.timeout(15000)});
+ if(!r.ok)throw Error('TheGamesDB HTTP '+r.status);
+ const json=await r.json();
+ if(json.code&&Number(json.code)!==200)throw Error('TheGamesDB '+json.code);
+ return (json.data?.games||[]).map(g=>({
+  name:g.game_title||g.title||'',url:tgdbArtwork(g,json.include?.boxart||json.data?.boxart),
+  source:'TheGamesDB',platforms:'Carátula frontal',id:g.id
+ })).filter(g=>g.name&&g.url);
+}
+async function tgdbCovers(term){
+ let matches=await tgdbSearch(term);
+ if(!matches.length){
+  const variants=searchVariants(term);
+  for(const v of variants.slice(1,3)){
+   try{matches.push(...await tgdbSearch(v))}catch(e){console.warn(e)}
+  }
+ }
+ const seen=new Set();
+ return matches.filter(g=>{const k=g.id+':'+g.url;if(seen.has(k))return false;seen.add(k);return true})
+  .sort((a,b)=>gameScore(b,term)-gameScore(a,term)).slice(0,20);
+}
+// Recover broken image layouts; preserve the original stored URL for editing.
+document.addEventListener('error',e=>{const img=e.target;if(!(img instanceof HTMLImageElement))return;const parent=img.parentElement;if(img.matches('.cover img,.gs-cover-choice img')){img.hidden=true;img.style.display='none';if(!parent.querySelector('.cover-fallback')){const label=document.createElement('span');label.className='cover-fallback';label.textContent='Portada no disponible';parent.append(label)}}else if(img.matches('#addCoverPreview,#editCoverPreview')){img.hidden=true;toast('No se pudo cargar la portada. Comprueba la URL o sube una imagen.')}else if(img.matches('#gsProfilePic,#avatarPreview')){img.style.visibility='hidden'}},true);
+document.addEventListener('load',e=>{if(e.target instanceof HTMLImageElement)e.target.style.visibility=''},true);
+async function compressCover(file){if(!['image/jpeg','image/png','image/webp'].includes(file.type))throw Error('Selecciona JPG, PNG o WebP');if(file.size>5*1024*1024)throw Error('La imagen original debe ocupar menos de 5 MB');const url=URL.createObjectURL(file);try{const img=new Image();img.src=url;await img.decode();const c=document.createElement('canvas');const factor=Math.min(1,800/Math.max(img.naturalWidth,img.naturalHeight));c.width=Math.max(1,Math.round(img.naturalWidth*factor));c.height=Math.max(1,Math.round(img.naturalHeight*factor));c.getContext('2d').drawImage(img,0,0,c.width,c.height);for(let q=.85;q>=.35;q-=.1){const data=c.toDataURL('image/jpeg',q);if(data.length<=550000)return data}throw Error('No se pudo comprimir la portada')}finally{URL.revokeObjectURL(url)}}
+function updateCoverPreview(inputId){
+ const input=$('#'+inputId),preview=$('#'+(inputId==='image'?'addCoverPreview':'editCoverPreview'));
+ if(!input||!preview)return;
+ const url=input.value.trim();
+ if(!url){preview.hidden=true;preview.removeAttribute('src');return}
+ if(!/^https:\/\//i.test(url)&&!url.startsWith('data:image/')){preview.hidden=true;return}
+ preview.hidden=false;preview.src=url;
+}
+for(const id of ['image','editImage'])$('#'+id)?.addEventListener('input',()=>updateCoverPreview(id));
+function showCoverMatches(container,matches,imageId,nameId){
+ if(!matches.length){container.innerHTML='<p class="muted">No aparece en la búsqueda. Puedes escribir el nombre y añadir una portada manualmente.</p>';return}
+ container.innerHTML='<p class="muted small">Ordenados por coincidencia con el título. Selecciona una carátula frontal de TheGamesDB.</p><div class="gs-cover-options">'+matches.map((g,i)=>`<button type="button" class="gs-cover-choice" data-cover-index="${i}" aria-label="Elegir imagen de ${esc(g.name)}">${g.url?`<img loading="lazy" src="${esc(g.url)}" alt="Imagen de ${esc(g.name)}">`:`<span class="muted small">Sin imagen</span>`}<span>${esc(g.name)}</span><small>${esc(g.platforms||'Plataforma no indicada')}</small></button>`).join('')+'</div>';
+ container.onclick=e=>{const btn=e.target.closest('[data-cover-index]');if(!btn)return;const g=matches[Number(btn.dataset.coverIndex)];if(!g)return;if(g.url)$('#'+imageId).value=g.url;if(nameId){$('#'+nameId).value=g.name;$('#sgdbSearchInput').value=g.name;}updateCoverPreview(imageId);container.querySelectorAll('[data-cover-index]').forEach(el=>el.classList.toggle('selected',el===btn));toast('Juego seleccionado: '+g.name)};
+}
+async function searchGameCovers(searchId,buttonId,resultsId,imageId,nameId){
+ const term=$('#'+searchId).value.trim()||$('#'+(imageId==='editImage'?'editName':'name')).value.trim();if(!term)return toast('Escribe el nombre de un videojuego');
+ const button=$('#'+buttonId),results=$('#'+resultsId);button.disabled=true;results.textContent='Buscando carátulas en TheGamesDB...';
+ try{showCoverMatches(results,await tgdbCovers(term),imageId,nameId)}
+ catch(err){console.error(err);results.textContent='No se pudo consultar TheGamesDB. Puedes añadir el juego y su portada manualmente.'}
+ finally{button.disabled=false}
+}
+$('#sgdbBtn').onclick=()=>searchGameCovers('sgdbSearchInput','sgdbBtn','results','image','name');
+$('#editSgdbBtn').onclick=()=>searchGameCovers('editSgdbSearch','editSgdbBtn','editResults','editImage',null);
+for(const [input,button] of [['sgdbSearchInput','sgdbBtn'],['editSgdbSearch','editSgdbBtn']]){$('#'+input)?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#'+button)?.click()}})}
+
+render();
+
+// Chat global. Firestore controla que cada mensaje pertenece al usuario autenticado.
+function renderChat(){
+ const panel=$('#chatMessages');if(!panel)return;
+ if(!user){panel.innerHTML='<div class="chat-empty">Inicia sesión para ver el chat.</div>';return}
+ if(!messages.length){panel.innerHTML='<div class="chat-empty">Todavía no hay mensajes. Estrena el chat.</div>';return}
+ const nearBottom=panel.scrollHeight-panel.scrollTop-panel.clientHeight<80;
+ panel.innerHTML=messages.map(m=>{const date=m.createdAt?.toDate?.();const time=date?date.toLocaleString('es-ES',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'Ahora';return `<div class="chat-msg ${m.uid===user.uid?'mine':''}"><div class="chat-meta"><b>${esc(publicUsername(m.uid))}</b><span>${esc(time)}</span></div><div class="chat-body">${esc(m.text)}</div>${isAdmin?`<button class="secondary" data-remove-message="${esc(m.id)}" type="button">Borrar mensaje</button>`:''}</div>`}).join('');
+ if(nearBottom)panel.scrollTop=panel.scrollHeight;
+}
+$('#chatForm').onsubmit=async e=>{
+ e.preventDefault();if(!active||!db)return toast('Activa tu cuenta para escribir');
+ const field=$('#chatInput'),text=field.value.trim();if(!text||text.length>280)return;
+ const button=$('#chatSend');button.disabled=true;
+ try{await addDoc(collection(db,'chat'),{uid:user.uid,name:(profile?.displayName||'Usuario').slice(0,80),text,createdAt:serverTimestamp()});field.value='';field.focus()}catch(e){error(e)}finally{button.disabled=false}
+};
+
+// Activación: el código se consume en la misma transacción que crea el perfil.
+$('#inviteForm').onsubmit=async e=>{e.preventDefault();if(!user||profile)return;const code=$('#inviteCode').value.trim().toLowerCase();if(!/^[a-f0-9]{32}$/.test(code))return toast('El código debe tener 32 caracteres');try{
+ await runTransaction(db,async t=>{const inv=doc(db,'invites',code),prof=doc(db,'profiles',user.uid);const [i,p]=await Promise.all([t.get(inv),t.get(prof)]);if(p.exists())throw Error('Esta cuenta ya está activada');if(!i.exists()||i.data().claimedBy)throw Error('Código inválido o ya utilizado');t.set(prof,defaultProfile(user,code));t.update(inv,{claimedBy:user.uid})});toast('Cuenta activada. Bienvenido a GameShare.');
+ }catch(e){error(e)}};
+$('#myProfile').onclick=()=>openProfile();
+$('#profileForm').onsubmit=async e=>{e.preventDefault();if(!active||!user)return toast('Tu sesión no está activa');const button=e.currentTarget.querySelector('button[type=submit]');if(button)button.disabled=true;try{const displayName=$('#pName').value.trim();if(!displayName)throw Error('Introduce un nombre de usuario');const file=$('#pAvatarFile').files[0];let newAvatar=avatarData;if(file)newAvatar=await shrinkAvatar(file);if(avatarRemoval)newAvatar='';const changes={displayName};const bio=$('#pBio').value.trim(),accent=$('#pAccent').value||'violet';if(bio!==(profile?.bio||''))changes.bio=bio;if(accent!==(profile?.accent||'violet'))changes.accent=accent;const ref=doc(db,'profiles',user.uid);if(file||avatarRemoval){changes.avatar='';const batch=writeBatch(db);batch.update(ref,changes);if(newAvatar)batch.set(doc(db,'avatars',user.uid),{image:newAvatar,updatedAt:serverTimestamp()});else batch.delete(doc(db,'avatars',user.uid));await batch.commit();}else{await updateDoc(ref,changes);}profile={...profile,...changes};members=members.map(m=>m.uid===user.uid?{...m,...changes}:m);$('#who').textContent=displayName+(isAdmin?' · Creador':'');if(file||avatarRemoval)avatarData=newAvatar;avatarRemoval=false;$('#profileDialog').close();updateProfileUI();render();renderChat();toast('Perfil actualizado')}catch(err){error(err)}finally{if(button)button.disabled=false}};
+function totalPoints(uid){return 0}
+function renderRanking(){}
+// Reto recreativo compatible con Spark: la validación se hace en el navegador.
+// Firestore impide duplicar la recompensa por usuario y día, pero no garantiza la respuesta.
+let dailyExpected=null;
+
+
+
+$('#newInviteForm').onsubmit=async e=>{e.preventDefault();if(!isAdmin)return;try{const a=new Uint8Array(16);crypto.getRandomValues(a);const code=[...a].map(x=>x.toString(16).padStart(2,'0')).join('');await setDoc(doc(db,'invites',code),{claimedBy:null,note:$('#inviteNote').value.trim(),createdAt:serverTimestamp()});$('#inviteOutput').classList.remove('hidden');$('#inviteOutput').innerHTML='<b>Código único:</b> <code>'+code+'</code><br><span class="small">Cópialo y envíaselo a tu amigo. Solo se usa una vez.</span>';$('#inviteNote').value='';toast('Código generado')}catch(e){error(e)}};
+function renderAdmin(){if(!isAdmin)return;renderAdminStats();
+ const waiting=requests.filter(r=>!members.some(m=>m.uid===r.uid));
+ $('#adminUsers').innerHTML='<h4>Solicitudes pendientes</h4>'+(waiting.map(r=>`<div class="profile-line"><div><b>${esc(r.name)}</b><p class="muted small">${esc(r.email)}</p></div><button class="primary" data-admin="approve" data-uid="${esc(r.uid)}">Activar</button></div>`).join('')||'<p class="muted">Ninguna solicitud pendiente.</p>')+'<h4>Cuentas activadas</h4>'+members.map(m=>`<div class="profile-line"><div><b>${esc(m.displayName)}${m.uid===creatorUid?' (creador)':''}</b><p class="muted small">${m.disabled?'Desactivada':'Activa'}</p></div>${m.uid!==creatorUid?`<button class="secondary" data-admin="toggle" data-uid="${esc(m.uid)}">${m.disabled?'Reactivar':'Desactivar'}</button>`:''}</div>`).join('');
+ $('#inviteList').innerHTML=invites.map(i=>`<div class="profile-line"><div><code class="small">${esc(i.code)}</code><p class="muted small">${esc(i.note)} · ${i.claimedBy?'Utilizado':'Sin utilizar'}</p></div>${!i.claimedBy?`<button class="secondary" data-admin="revoke" data-code="${esc(i.code)}">Revocar</button>`:''}</div>`).join('')||'<p class="muted">No hay códigos generados.</p>';
+}
+$('#adminSection').onclick=async e=>{const b=e.target.closest('[data-admin]');if(!b||!isAdmin)return;try{if(b.dataset.admin==='approve'){const r=requests.find(x=>x.uid===b.dataset.uid);if(!r)return;await setDoc(doc(db,'profiles',r.uid),{displayName:(r.email?.split('@')[0]||r.name||'Jugador').slice(0,45),avatar:'',bio:'',accent:'violet',joinedAt:serverTimestamp(),inviteCode:'MANUAL',disabled:false,points:0,lastReward:''});toast('Cuenta activada sin código')}
+ else if(b.dataset.admin==='toggle'){const m=members.find(x=>x.uid===b.dataset.uid);if(!m||m.uid===creatorUid)return;await updateDoc(doc(db,'profiles',m.uid),{disabled:!m.disabled});toast('Permisos actualizados')}
+ else if(b.dataset.admin==='revoke'){await deleteDoc(doc(db,'invites',b.dataset.code));toast('Código revocado')}}catch(err){error(err)}};
+
+$('#editForm').onsubmit=async e=>{e.preventDefault();if(!selected||!active)return toast('No hay juego seleccionado');const btn=e.currentTarget.querySelector('button[type=submit]');if(btn)btn.disabled=true;try{const file=$('#editCoverFile')?.files[0];const image=file?await compressCover(file):$('#editImage').value.trim()||((selected.image||'').startsWith('data:')?selected.image:'');if(image.length>600000)throw Error('La portada es demasiado grande');await updateDoc(doc(db,'games',selected.id),{name:$('#editName').value.trim(),platform:$('#editPlatform').value,image,available:$('#editAvailability').value==='available'});$('#editDialog').close();toast('Juego editado')}catch(err){error(err)}finally{if(btn)btn.disabled=false}};
+$('#chatMessages').onclick=async e=>{const b=e.target.closest('[data-remove-message]');if(!b||!isAdmin)return;if(!confirm('¿Borrar este mensaje del chat?'))return;try{await deleteDoc(doc(db,'chat',b.dataset.removeMessage));toast('Mensaje eliminado')}catch(e){error(e)}};
+
+// Navegación independiente sin recargar la aplicación ni perder los listeners.
+let currentPane='library',avatarRemoval=false;
+function setupNavigation(){
+ const root=$('#privateApp');if(!root)return;
+ const nav=document.createElement('nav');nav.className='gs-nav';nav.setAttribute('aria-label','Secciones de GameShare');
+ const panes={};const labels=[['library','Biblioteca'],['mine','Mis juegos'],['trades','Solicitudes'],['chat','Chat'],['profile','Mi cuenta'],['admin','Administración']];
+ for(const [id,label] of labels){const btn=document.createElement('button');btn.type='button';btn.textContent=label;btn.dataset.pane=id;btn.setAttribute('aria-selected','false');btn.onclick=()=>switchPane(id);if(id==='admin')btn.hidden=!isAdmin;nav.append(btn);const pane=document.createElement('div');pane.className='gs-pane';pane.dataset.paneContent=id;pane.hidden=true;panes[id]=pane;root.append(pane)}
+ root.prepend(nav);
+ const hero=root.querySelector('.hero')||document.querySelector('.hero');
+ // La cabecera hero está fuera de privateApp; se mantiene como portada.
+ const stats=root.querySelector('.stats'),tools=root.querySelector('.tools'),gamesEl=$('#games');
+ if(stats)panes.library.append(stats);
+ if(tools)panes.library.append(tools);
+ if(gamesEl)panes.library.append(gamesEl);
+ const chat=root.querySelector('.chat-section');if(chat)panes.chat.append(chat);
+ 
+ const admin=$('#adminSection');if(admin)panes.admin.append(admin);
+ const mine=document.createElement('div');mine.innerHTML='<h2 class="gs-heading">Mis juegos y préstamos</h2><p class="muted">Consulta los juegos que has compartido y comprueba las devoluciones pendientes.</p><div class="gs-quick"><button class="primary" id="myAddGame">Añadir juego</button><button class="secondary" id="myHistory">Historial de devoluciones</button></div><div id="loanOverview" class="loan-overview"></div><div id="myGameList" class="grid"></div>';panes.mine.append(mine);
+ $('#myAddGame').onclick=()=>$('#add').click();$('#myHistory').onclick=()=>$('#history').click();
+ panes.profile.innerHTML='<h2 class="gs-heading">Mi cuenta</h2><div class="gs-profile-summary"><img id="gsProfilePic" alt="Foto de perfil"><div><h2 id="gsProfileName">Mi perfil</h2><p class="muted" id="gsProfileBio">Personaliza tu cuenta</p></div></div><button class="primary" id="gsEditProfile">Editar perfil y foto</button><p class="gs-help">Solo tú puedes modificar tu perfil. Los permisos se gestionan por separado.</p>';
+ $('#gsEditProfile').onclick=()=>openProfile();
+ const tradeContent=document.createElement('div');tradeContent.id='gsTradeContent';panes.trades.append(tradeContent);
+ switchPane('library');renderTrades();
+}
+function switchPane(id){if(id==='admin'&&!isAdmin)return;currentPane=id;document.querySelectorAll('.gs-pane').forEach(el=>el.hidden=el.dataset.paneContent!==id);document.querySelectorAll('.gs-nav button').forEach(el=>{el.setAttribute('aria-selected',String(el.dataset.pane===id));el.hidden=el.dataset.pane==='admin'&&!isAdmin});onlyMine=false;if(id==='mine')renderMine();if(id==='trades')renderTrades();if(id==='library')render();if(id==='profile')updateProfileUI();}
+
+// Solicitudes: el propietario decide si acepta. No se modifica un préstamo automáticamente.
+function openTradeOffer(target){
+ const available=games.filter(g=>g.ownerId===user?.uid&&!g.loan&&g.available!==false);
+ if(!available.length)return toast('Añade primero un juego disponible para ofrecer');
+ const dialog=$('#tradeOfferDialog');
+ $('#tradeTargetName').textContent=target.name+' · de '+publicUsername(target.ownerId);
+ $('#tradeMyGame').innerHTML=available.map(g=>`<option value="${esc(g.id)}">${esc(g.name)} (${esc(g.platform)})</option>`).join('');
+ dialog.dataset.target=target.id;
+ dialog.showModal();
+}
+$('#tradeOfferForm').onsubmit=async e=>{
+ e.preventDefault();
+ if(!user||!active)return toast('Activa tu cuenta para enviar una propuesta');
+ const target=games.find(g=>g.id===$('#tradeOfferDialog').dataset.target);
+ const mine=games.find(g=>g.id===$('#tradeMyGame').value);
+ if(!target||!mine||target.ownerId===user?.uid||mine.ownerId!==user.uid||target.loan||mine.loan||target.available===false||mine.available===false)return toast('Comprueba la disponibilidad de los juegos');
+ try{
+  await addDoc(collection(db,'tradeRequests'),{kind:'exchange',gameId:target.id,gameName:target.name,offeredGameId:mine.id,offeredGameName:mine.name,ownerId:target.ownerId,fromId:user.uid,fromName:publicUsername(user.uid),status:'pending',createdAt:serverTimestamp()});
+  $('#tradeOfferDialog').close();toast('Propuesta de intercambio enviada');
+ }catch(err){error(err)}
+};
+function renderTrades(){
+ const el=document.querySelector('#gsTradeContent');if(!el)return;
+ if(!user){el.innerHTML='<p>Inicia sesión para ver las solicitudes.</p>';return}
+ const relevant=tradeRequests.filter(t=>t.ownerId===user.uid||t.fromId===user.uid).sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0));
+ el.innerHTML='<h2 class="gs-heading">Solicitudes</h2><p class="muted">Pide juegos ajenos, ofrece uno de los tuyos y acepta o rechaza las propuestas recibidas. Al aceptar, elige la duración y se registrará el préstamo automáticamente. En un intercambio se prestan ambos juegos durante el mismo plazo.</p>'+
+ (relevant.length?relevant.map(t=>{
+ const received=t.ownerId===user.uid;
+ const kind=t.kind==='exchange'?'Intercambio':'Préstamo solicitado';
+ const other=received?publicUsername(t.fromId):publicUsername(t.ownerId);
+ const label=t.status==='pending'?'Pendiente':t.status==='accepted'?'Aceptada':'Rechazada';
+ return `<article class="gs-trade-card"><b>${esc(kind)}</b> · ${esc(label)}<p>${esc(t.gameName||'Juego')} ${t.kind==='exchange'?`↔ ${esc(t.offeredGameName||'Juego ofrecido')}`:''}</p><p class="muted small">${received?'De':'Para'}: ${esc(other)}</p>${received&&t.status==='pending'?`<div class="buttons"><button class="primary" data-trade-action="accepted" data-trade-id="${esc(t.id)}">Aceptar</button><button class="secondary" data-trade-action="rejected" data-trade-id="${esc(t.id)}">Rechazar</button></div>`:''}${t.status==='accepted'?(t.due?`<p class="muted small">Préstamo registrado · Devolución: ${esc(t.due)}</p>`:'<p class="muted small">Solicitud aceptada anteriormente.</p>'):''}</article>`;
+ }).join(''):'<p class="muted">Todavía no hay solicitudes. Puedes pedir prestado o proponer un intercambio desde la biblioteca.</p>');
+}
+document.addEventListener('click',async e=>{
+ const b=e.target.closest('[data-trade-action]');if(!b||!user||!active)return;
+ const t=tradeRequests.find(t=>t.id===b.dataset.tradeId);
+ if(!t||t.ownerId!==user.uid||t.status!=='pending')return;
+ if(b.dataset.tradeAction==='accepted'){
+  const d=$('#acceptRequestDialog');d.dataset.requestId=t.id;
+  $('#acceptRequestTitle').textContent=t.gameName+(t.kind==='exchange'?' ↔ '+t.offeredGameName:'')+' · '+publicUsername(t.fromId);
+  $('#acceptDays').value='7';d.showModal();return;
+ }
+ b.disabled=true;
+ try{await updateDoc(doc(db,'tradeRequests',t.id),{status:'rejected'});toast('Solicitud rechazada')}catch(err){error(err)}finally{b.disabled=false}
+});
+function requestDates(days,now=new Date()){
+ const fmt=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+ const end=new Date(now);end.setDate(end.getDate()+days);return {start:fmt(now),due:fmt(end)};
+}
+$('#acceptRequestForm').onsubmit=async e=>{
+ e.preventDefault();if(!user||!active)return;
+ const days=Number($('#acceptDays').value);if(!Number.isInteger(days)||days<1||days>365)return toast('Introduce una duración de 1 a 365 días');
+ const id=$('#acceptRequestDialog').dataset.requestId,uid=user.uid,{start,due}=requestDates(days);
+ const button=e.currentTarget.querySelector('button[type=submit]');button.disabled=true;
+ try{
+  await runTransaction(db,async tx=>{
+   const ref=doc(db,'tradeRequests',id),rs=await tx.get(ref);if(!rs.exists())throw Error('La solicitud ya no existe');
+   const t=rs.data();if(t.ownerId!==uid||t.status!=='pending')throw Error('La solicitud ya no está pendiente');
+   const targetRef=doc(db,'games',t.gameId),target=await tx.get(targetRef);
+   const offeredRef=t.kind==='exchange'?doc(db,'games',t.offeredGameId):null;
+   const offered=offeredRef?await tx.get(offeredRef):null;
+   const free=(s,owner)=>s?.exists()&&s.data().ownerId===owner&&!s.data().loan&&s.data().available!==false;
+   if(!free(target,uid))throw Error('Tu juego ya no está disponible');
+   if(offeredRef&&!free(offered,t.fromId))throw Error('El juego ofrecido ya no está disponible');
+   tx.update(targetRef,{loan:{borrowerId:t.fromId,borrower:publicUsername(t.fromId),start,due,requestId:id}});
+   if(offeredRef)tx.update(offeredRef,{loan:{borrowerId:uid,borrower:publicUsername(uid),start,due,requestId:id}});
+   tx.update(ref,{status:'accepted',start,due});
+  });
+  $('#acceptRequestDialog').close();toast('Solicitud aceptada. Préstamo registrado automáticamente');
+ }catch(err){error(err)}finally{button.disabled=false}
+};
+
+function renderMine(){const el=$('#myGameList');if(!el)return;const own=games.filter(g=>g.ownerId===user?.uid);const overview=$('#loanOverview');if(overview){const lent=own.filter(g=>g.loan);const overdue=lent.filter(late);overview.innerHTML=`<div><strong>${lent.length}</strong><span>Préstamos activos</span></div><div><strong>${overdue.length}</strong><span>Con retraso</span></div>`;}el.innerHTML=own.length?own.map(g=>`<article class="game"><div class="cover">${g.image?`<img loading="lazy" src="${esc(g.image)}" alt="">`:'Sin portada'}</div><div class="body"><h3>${esc(g.name)}</h3><p class="muted small">${esc(g.platform)} · ${g.loan?'Prestado':g.available===false?'No disponible':'Disponible'}</p>${loanDetails(g)}<div class="actions"><button class="secondary" data-open-game="${esc(g.id)}">Gestionar en biblioteca</button></div></div></article>`).join(''):'<p class="muted">Todavía no has añadido juegos. ¡Comparte el primero!</p>';}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-open-game]');if(b){switchPane('library');$('#query').value=games.find(g=>g.id===b.dataset.openGame)?.name||'';render();}});
+function updateProfileUI(){const name=$('#gsProfileName'),pic=$('#gsProfilePic'),bio=$('#gsProfileBio'),points=$('#gsProfilePoints');if(name)name.textContent=profile?.displayName||'Mi cuenta';if(bio)bio.textContent=profile?.bio||'Sin biografía';if(pic){const src=avatarData||profile?.avatar||'';if(src){pic.src=src;pic.style.display='block'}else pic.style.display='none'}if($('#avatarPreview')){const src=avatarRemoval?'':avatarData||profile?.avatar||'';if(src)$('#avatarPreview').src=src;else $('#avatarPreview').removeAttribute('src')}if(currentPane==='mine')renderMine();}
+function openProfile(){if(!profile)return;avatarRemoval=false;$('#pName').value=profile.displayName;$('#pBio').value=profile.bio;$('#pAccent').value=['violet','blue','green','pink','orange'].includes(profile.accent)?profile.accent:'violet';$('#pAvatarFile').value='';updateProfileUI();$('#profileDialog').showModal();}
+$('#removeAvatar').onclick=()=>{avatarRemoval=true;$('#pAvatarFile').value='';$('#avatarPreview').removeAttribute('src');};
+$('#pAvatarFile').onchange=async e=>{const file=e.target.files[0];if(!file)return;try{const img=await shrinkAvatar(file);$('#avatarPreview').src=img;avatarRemoval=false}catch(err){error(err);e.target.value=''}};
+async function shrinkAvatar(file){if(!['image/jpeg','image/png','image/webp'].includes(file.type))throw Error('Selecciona JPG, PNG o WebP');if(file.size>5*1024*1024)throw Error('La imagen original debe ocupar menos de 5 MB');const url=URL.createObjectURL(file);try{const img=new Image();img.src=url;await img.decode();const side=160,c=document.createElement('canvas');c.width=c.height=side;const ctx=c.getContext('2d'),n=Math.min(img.naturalWidth,img.naturalHeight),sx=(img.naturalWidth-n)/2,sy=(img.naturalHeight-n)/2;ctx.drawImage(img,sx,sy,n,n,0,0,side,side);let quality=.78,data=c.toDataURL('image/webp',quality);while(data.length>65000&&quality>.32){quality-=.1;data=c.toDataURL('image/webp',quality)}if(data.length>65000)throw Error('No se pudo comprimir la foto suficientemente');return data}finally{URL.revokeObjectURL(url)}}
+setupNavigation();
+
+document.addEventListener('submit',e=>e.target.closest('dialog')?.querySelector('.form-error')?.remove(),true);
+
+// Aviso global: una sola ficha de Firestore, editable exclusivamente por el creador.
+let announcementDraftDirty=false;
+function resetAnnouncement(){
+ $('#gsAnnouncement').classList.add('hidden');$('#gsAnnouncementText').textContent='';
+ $('#gsAnnouncementInput').value='';$('#gsAnnouncementState').textContent='';announcementDraftDirty=false;
+}
+function renderAnnouncement(data){
+ const text=typeof data?.text==='string'?data.text:'';
+ $('#gsAnnouncementText').textContent=text;
+ $('#gsAnnouncement').classList.toggle('hidden',!(active&&data?.visible===true&&text.trim()));
+ if(isAdmin){if(!announcementDraftDirty)$('#gsAnnouncementInput').value=text;$('#gsAnnouncementState').textContent=data?.visible&&text.trim()?'Anuncio publicado':'Sin anuncio visible';}
+}
+$('#gsAnnouncementInput').addEventListener('input',()=>{announcementDraftDirty=true});
+async function saveAnnouncement(visible){
+ if(!active||!isAdmin||!user||user.uid!==creatorUid)return;
+ const text=$('#gsAnnouncementInput').value.trim();
+ if(visible&&!text)return toast('Escribe un mensaje para publicar');
+ const buttons=[$('#gsAnnouncementPublish'),$('#gsAnnouncementHide')];buttons.forEach(b=>b.disabled=true);
+ try{await setDoc(doc(db,'settings','announcement'),{text,visible,updatedAt:serverTimestamp()});announcementDraftDirty=false;toast(visible?'Anuncio publicado':'Anuncio ocultado');}
+ catch(e){error(e)}finally{buttons.forEach(b=>b.disabled=false)}
+}
+$('#gsAnnouncementForm').addEventListener('submit',e=>{e.preventDefault();saveAnnouncement(true)});
+$('#gsAnnouncementHide').addEventListener('click',()=>saveAnnouncement(false));
+
+// Images inserted into sections, never behind content.
+let bgConfig=null,bgBusy=false;
+const imageSections={library:'Biblioteca',mine:'Mis juegos',trades:'Solicitudes',chat:'Chat',profile:'Mi cuenta',admin:'Administración'};
+const imagePositions={top:'Inicio',middle:'En medio',bottom:'Final'};
+function originalBackground(){return Array.from({length:5},(_,i)=>`./assets/memes/meme-${i+1}.jpg`)}
+function backgroundSource(s){return typeof s==='string'&&s.length<=90000&&(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(s)||originalBackground().includes(s))}
+function resetBackground(){bgConfig=null;document.querySelectorAll('.gs-inline-image').forEach(el=>el.remove());$('#gsBgList').replaceChildren();$('#gsBgState').textContent='Cargando configuración…';setBgButtons()}
+function setBgButtons(){for(const el of document.querySelectorAll('#gsBgToggle,#gsBgForm button,#gsBgList button,#gsBgList select'))el.disabled=!bgConfig||bgBusy||!isAdmin||!active}
+function makeSelect(options,value){const el=document.createElement('select');for(const [key,label] of Object.entries(options)){const op=document.createElement('option');op.value=key;op.textContent=label;el.append(op)}el.value=value;return el}
+function renderBackground(data){bgConfig=data?{enabled:data.enabled===true,images:Array.isArray(data.images)?data.images.filter(i=>i&&backgroundSource(i.src)&&Object.hasOwn(imageSections,i.section)&&Object.hasOwn(imagePositions,i.position)).slice(0,8):[]}:{enabled:true,images:[]};
+ document.querySelectorAll('.gs-inline-image').forEach(el=>el.remove());
+ if(active&&bgConfig.enabled){for(const item of bgConfig.images){const pane=document.querySelector(`[data-pane-content="${item.section}"]`);if(!pane)continue;const div=document.createElement('div');div.className='gs-inline-image';div.dataset.position=item.position;const img=new Image();img.src=item.src;img.alt='Imagen publicada por el administrador';img.loading='lazy';img.onerror=()=>{div.hidden=true};div.append(img);if(item.position==='top'){const anchor=[...pane.children].find(n=>!n.classList.contains('gs-inline-image'));pane.insertBefore(div,anchor||null)}else if(item.position==='middle'){const nodes=[...pane.children].filter(n=>!n.classList.contains('gs-inline-image'));const anchor=nodes.length>1?nodes[Math.ceil(nodes.length/2)]:null;if(anchor)pane.insertBefore(div,anchor);else if(nodes[0]&&nodes[0].children.length>1){const inner=[...nodes[0].children].filter(n=>!n.classList.contains('gs-inline-image'));nodes[0].insertBefore(div,inner[Math.ceil(inner.length/2)]||null)}else pane.append(div)}else pane.append(div)}}
+ if(isAdmin){$('#gsBgToggle').textContent=bgConfig.enabled?'Ocultar imágenes para todos':'Mostrar imágenes para todos';$('#gsBgState').textContent=(bgConfig.enabled?'Visibles':'Ocultas')+' · '+bgConfig.images.length+'/8 imágenes';$('#gsBgList').replaceChildren(...bgConfig.images.map((item,i)=>{const div=document.createElement('div'),img=new Image(),section=makeSelect(imageSections,item.section),pos=makeSelect(imagePositions,item.position),save=document.createElement('button'),remove=document.createElement('button');img.src=item.src;img.alt='Imagen '+(i+1);save.type=remove.type='button';save.className=remove.className='secondary';save.textContent='Mover';remove.textContent='Quitar';save.onclick=()=>changeBackground(c=>({...c,images:c.images.map((x,j)=>j===i?{...x,section:section.value,position:pos.value}:x)}));remove.onclick=()=>changeBackground(c=>({...c,images:c.images.filter((_,j)=>j!==i)}));div.append(img,section,pos,save,remove);return div}));}setBgButtons()}
+async function changeBackground(change){if(!active||!isAdmin||user?.uid!==creatorUid||!bgConfig||bgBusy)return;bgBusy=true;setBgButtons();try{const ref=doc(db,'settings','sectionImages');await runTransaction(db,async tx=>{const snap=await tx.get(ref);const current=snap.exists()?snap.data():{enabled:true,images:[]};const next=change(current);tx.set(ref,{enabled:next.enabled,images:next.images,updatedAt:serverTimestamp()})});toast('Imágenes actualizadas para todos')}catch(e){error(e)}finally{bgBusy=false;setBgButtons()}}
+$('#gsBgToggle').onclick=()=>changeBackground(c=>({...c,enabled:!c.enabled}));
+async function compressBackground(file){if(!file||!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>5*1024*1024)throw Error('Selecciona JPG, PNG o WebP de hasta 5 MB');const url=URL.createObjectURL(file);try{const img=new Image();img.src=url;await img.decode();const c=document.createElement('canvas');const ctx=c.getContext('2d');for(const max of [500,360,240]){const scale=Math.min(1,max/Math.max(img.naturalWidth,img.naturalHeight));c.width=Math.max(1,Math.round(img.naturalWidth*scale));c.height=Math.max(1,Math.round(img.naturalHeight*scale));ctx.fillStyle='#0c1420';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(img,0,0,c.width,c.height);for(const q of [.8,.6,.4]){const data=c.toDataURL('image/jpeg',q);if(data.length<=90000)return data}}throw Error('No se pudo reducir la imagen')}finally{URL.revokeObjectURL(url)}}
+
+$('#gsBgForm').onsubmit=async e=>{e.preventDefault();if(!active||!isAdmin||!bgConfig||bgBusy)return;try{const file=$('#gsBgFile').files[0];const src=file?await compressBackground(file):$('#gsBgOriginal').value;if(!backgroundSource(src))throw Error('Elige una imagen');const item={src,section:$('#gsBgSection').value,position:$('#gsBgPosition').value};await changeBackground(c=>{if(c.images.length>=8)throw Error('Máximo 8 imágenes');return {...c,images:[...c.images,item]}});$('#gsBgFile').value=''}catch(err){error(err)}};
+// Reinsert if a content refresh removed an inserted image.
+let inlineQueued=false;
+const inlineObserver=new MutationObserver(()=>{if(!bgConfig?.enabled||!active||inlineQueued||document.querySelectorAll('.gs-inline-image').length===bgConfig.images.length)return;inlineQueued=true;queueMicrotask(()=>{inlineObserver.disconnect();try{if(bgConfig)renderBackground(bgConfig)}finally{inlineQueued=false;inlineObserver.observe($('#privateApp'),{childList:true,subtree:true})}})});
+inlineObserver.observe($('#privateApp'),{childList:true,subtree:true});
+function renderAdminStats(){if(!isAdmin)return;const el=$('#gsAdminStats');if(!el)return;const values=[['Usuarios activos',members.filter(m=>!m.disabled).length],['Juegos',games.length],['Prestados',games.filter(g=>g.loan).length],['Atrasados',games.filter(g=>g.loan&&late(g)).length],['Sin portada',games.filter(g=>!g.image).length],['Solicitudes de alta',requests.filter(r=>!members.some(m=>m.uid===r.uid)).length]];el.innerHTML=values.map(([name,n])=>`<div><strong>${n}</strong><span class="muted small">${name}</span></div>`).join('')}
+$('#gsExportGames').onclick=()=>{if(!active||!isAdmin)return;const cell=v=>'"'+String(v??'').replace(/^[=+@\-\t\r]/,"'$&").replace(/"/g,'""')+'"';const lines=[['Juego','Plataforma','Propietario','Estado','Devolución'],...games.map(g=>[g.name,g.platform,publicUsername(g.ownerId),g.loan?(late(g)?'Atrasado':'Prestado'):g.available===false?'No disponible':'Disponible',g.loan?.due||''])];const url=URL.createObjectURL(new Blob(['\uFEFF'+lines.map(row=>row.map(cell).join(';')).join('\r\n')],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='GameShare-inventario-'+today()+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
+$('#gsCheckCovers').onclick=async()=>{if(!active||!isAdmin)return;const b=$('#gsCheckCovers'),el=$('#gsCoverStatus');b.disabled=true;el.textContent='Consultando TheGamesDB…';try{const u=new URL('https://gameshare-caratulas.gameshareapp.workers.dev');u.searchParams.set('name','Minecraft');const r=await fetch(u);if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(j.code&&j.code!==200)throw Error('TheGamesDB '+j.code);const count=j.data?.games?.length||0;el.textContent=count?'Servicio responde: '+count+' resultados para Minecraft.':'Servicio responde, pero no devuelve resultados.'}catch(e){el.textContent='No se pudo consultar el servicio: '+e.message}finally{b.disabled=false}};

@@ -1,0 +1,15 @@
+{
+  "projects": {
+    "default": "gameshare-ff557"
+  },
+  "targets": {
+    "gameshare-ff557": {
+      "hosting": {
+        "gameshareapp": [
+          "gameshareapp"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}
