@@ -235,6 +235,45 @@ service cloud.firestore {
 
   // Personal data is only accessible to its own member.
   function extraMember(uid) { return exists(/databases/$(database)/documents/profiles/$(uid)) && get(/databases/$(database)/documents/profiles/$(uid)).data.get('disabled',false)==false; }
+
+  // Pronósticos gratuitos: sin saldo, apuestas, premios ni transferencias.
+  match /predictionMatches/{id} {
+    allow read: if member();
+    allow create: if admin() &&
+      request.resource.data.keys().hasAll(['league','home','away','kickoff','result','createdAt']) &&
+      request.resource.data.keys().hasOnly(['league','home','away','kickoff','result','createdAt']) &&
+      request.resource.data.league is string && request.resource.data.league.size() > 0 && request.resource.data.league.size() <= 80 &&
+      request.resource.data.home is string && request.resource.data.home.size() > 0 && request.resource.data.home.size() <= 80 &&
+      request.resource.data.away is string && request.resource.data.away.size() > 0 && request.resource.data.away.size() <= 80 &&
+      request.resource.data.home != request.resource.data.away &&
+      request.resource.data.kickoff is timestamp && request.resource.data.kickoff > request.time &&
+      request.resource.data.result == null && request.resource.data.createdAt == request.time;
+    allow update: if admin() && resource.data.result == null &&
+      resource.data.kickoff <= request.time &&
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['result','resolvedAt']) &&
+      request.resource.data.result in ['home','draw','away','cancelled'] &&
+      request.resource.data.resolvedAt == request.time;
+    allow delete: if false;
+  }
+  function validPrediction(id) {
+    let p = request.resource.data;
+    let matchPath = /databases/$(database)/documents/predictionMatches/$(p.matchId);
+    return p.keys().hasAll(['matchId','uid','choice','updatedAt']) &&
+      p.keys().hasOnly(['matchId','uid','choice','updatedAt']) &&
+      p.uid == request.auth.uid && p.matchId is string &&
+      id == p.matchId + '_' + request.auth.uid &&
+      p.choice in ['home','draw','away'] && p.updatedAt == request.time &&
+      exists(matchPath) && get(matchPath).data.result == null &&
+      request.time < get(matchPath).data.kickoff;
+  }
+  match /predictionEntries/{id} {
+    allow read: if member();
+    allow create: if member() && validPrediction(id);
+    allow update: if member() && resource.data.uid == request.auth.uid &&
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['choice','updatedAt']) &&
+      validPrediction(id);
+    allow delete: if false;
+  }
   match /personalExtras/{uid} {
     allow read: if member() && request.auth.uid == uid;
     allow create,update: if member() && request.auth.uid == uid &&
