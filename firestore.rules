@@ -5,7 +5,8 @@ service cloud.firestore {
   function admin() { return request.auth != null && request.auth.uid == 'kMn151Uv3GP2nnfkZXl5FwKxhsy2'; }
   function signed() { return request.auth != null; }
   function me() { return get(/databases/$(database)/documents/profiles/$(request.auth.uid)); }
-  function member() { return signed() && (admin() || (exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) && me().data.get('disabled', false) == false)); }
+  function maintenanceOpen() { return !exists(/databases/$(database)/documents/settings/site) || get(/databases/$(database)/documents/settings/site).data.get('maintenance',false)==false; }
+  function member() { return signed() && (admin() || (maintenanceOpen() && exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) && me().data.get('disabled', false) == false)); }
   function profileKeys(){return ['displayName','avatar','bio','accent','joinedAt','inviteCode','disabled','points','lastReward'];}
   function validProfile(d){return d.keys().hasOnly(profileKeys()) && d.keys().hasAll(profileKeys()) && d.displayName is string && d.displayName.size()>0 && d.displayName.size()<=45 && d.avatar is string && d.avatar.size()<=800 && d.bio is string && d.bio.size()<=240 && d.accent in ['violet','blue','green','pink','orange'] && d.disabled == false && d.points == 0 && d.lastReward == '' && d.joinedAt == request.time && d.inviteCode is string;}
   function validBgImage(s) { return s is string && s.size() <= 90000 && (s.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+') || s.matches('[.]/assets/memes/meme-[1-5][.]jpg')); }
@@ -170,6 +171,72 @@ service cloud.firestore {
         (resource.data.kind == 'loan' || (resource.data.kind == 'exchange' &&
           getAfter(/databases/$(database)/documents/games/$(resource.data.offeredGameId)).data.loan.requestId == id &&
           getAfter(/databases/$(database)/documents/games/$(resource.data.offeredGameId)).data.loan.borrowerId == resource.data.ownerId))));
+    allow delete: if false;
+  }
+
+  // Personal data is only accessible to its own member.
+  function extraMember(uid) { return exists(/databases/$(database)/documents/profiles/$(uid)) && get(/databases/$(database)/documents/profiles/$(uid)).data.get('disabled',false)==false; }
+  match /personalExtras/{uid} {
+    allow read: if member() && request.auth.uid == uid;
+    allow create,update: if member() && request.auth.uid == uid &&
+      request.resource.data.keys().hasOnly(['wishes','watch','seen','blocked']) &&
+      request.resource.data.keys().hasAll(['wishes','watch','seen','blocked']) &&
+      request.resource.data.wishes is list && request.resource.data.wishes.size() <= 50 &&
+      request.resource.data.watch is list && request.resource.data.watch.size() <= 50 &&
+      request.resource.data.seen is list && request.resource.data.seen.size() <= 200 &&
+      request.resource.data.blocked is list && request.resource.data.blocked.size() <= 100;
+    allow delete: if member() && request.auth.uid == uid;
+  }
+  match /privateMessages/{id} {
+    allow read: if member() && (resource.data.fromId == request.auth.uid || resource.data.toId == request.auth.uid);
+    allow create: if member() &&
+      request.resource.data.keys().hasOnly(['fromId','toId','text','createdAt']) &&
+      request.resource.data.keys().hasAll(['fromId','toId','text','createdAt']) &&
+      request.resource.data.fromId == request.auth.uid &&
+      request.resource.data.toId is string && request.resource.data.toId != request.auth.uid &&
+      extraMember(request.resource.data.toId) &&
+      request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 500 &&
+      request.resource.data.createdAt == request.time &&
+      (!exists(/databases/$(database)/documents/personalExtras/$(request.resource.data.toId)) ||
+       !(request.auth.uid in get(/databases/$(database)/documents/personalExtras/$(request.resource.data.toId)).data.get('blocked',[])));
+    allow update,delete: if false;
+  }
+  match /gameReviews/{id} {
+    allow read: if member();
+    allow create,update: if member() && request.resource.data.keys().hasAll(['gameId','uid','score','text','updatedAt']) &&
+      request.resource.data.keys().hasOnly(['gameId','uid','score','text','updatedAt']) &&
+      request.resource.data.uid == request.auth.uid && request.resource.data.gameId is string &&
+      id == request.resource.data.gameId + '_' + request.auth.uid &&
+      exists(/databases/$(database)/documents/games/$(request.resource.data.gameId)) &&
+      request.resource.data.score is int && request.resource.data.score >= 1 && request.resource.data.score <= 10 &&
+      request.resource.data.text is string && request.resource.data.text.size() <= 400 &&
+      request.resource.data.updatedAt == request.time;
+    allow delete: if admin() || (member() && resource.data.uid == request.auth.uid);
+  }
+  match /personalNotices/{id} {
+    allow read: if admin() || (member() && resource.data.toId == request.auth.uid);
+    allow create: if admin() && request.resource.data.keys().hasOnly(['toId','text','createdAt']) &&
+      request.resource.data.keys().hasAll(['toId','text','createdAt']) && request.resource.data.toId is string &&
+      extraMember(request.resource.data.toId) && request.resource.data.text is string &&
+      request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 500 &&
+      request.resource.data.createdAt == request.time;
+    allow update,delete: if false;
+  }
+  match /adminAudit/{id} {
+    allow read: if admin();
+    allow create: if admin() && request.resource.data.keys().hasOnly(['action','createdAt']) &&
+      request.resource.data.keys().hasAll(['action','createdAt']) && request.resource.data.action is string &&
+      request.resource.data.action.size() <= 240 && request.resource.data.createdAt == request.time;
+    allow update,delete: if false;
+  }
+  match /settings/site {
+    allow read: if signed();
+    allow create,update: if admin() && request.resource.data.keys().hasAll(['name','accent','logo','maintenance','updatedAt']) &&
+      request.resource.data.keys().hasOnly(['name','accent','logo','maintenance','updatedAt']) &&
+      request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 40 &&
+      request.resource.data.accent in ['prism','turquoise','orange','fuchsia','blue'] &&
+      request.resource.data.logo is string && (request.resource.data.logo == '' || validBgImage(request.resource.data.logo)) &&
+      request.resource.data.maintenance is bool && request.resource.data.updatedAt == request.time;
     allow delete: if false;
   }
 
