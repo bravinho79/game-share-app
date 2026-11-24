@@ -1,0 +1,4 @@
+// Network-only service worker: never cache account data, messages or Firebase responses.
+self.addEventListener('install',()=>self.skipWaiting());
+self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch',event=>{if(event.request.mode!=='navigate'||new URL(event.request.url).origin!==self.location.origin)return;event.respondWith(fetch(event.request).catch(()=>new Response('<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GameShare sin conexión</title><body style="font:16px system-ui;padding:24px;color:#263049;background:#fff"><h1>Sin conexión</h1><p>GameShare necesita internet para sincronizar la biblioteca y los préstamos.</p><button onclick="location.reload()">Reintentar</button></body></html>',{headers:{'Content-Type':'text/html; charset=utf-8'},status:503})));});
