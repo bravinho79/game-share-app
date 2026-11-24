@@ -78,12 +78,69 @@ service cloud.firestore {
    allow create: if signed() && uid == request.auth.uid && request.resource.data.keys().hasOnly(['name','email','requestedAt']) && request.resource.data.name is string && request.resource.data.name.size()<=80 && request.resource.data.email is string && request.resource.data.email.size()<=150 && request.resource.data.requestedAt == request.time;
    allow update,delete: if admin();
   }
+
+  // Cada documento sigue representando una copia física; la ficha se agrupa en la interfaz.
+  function queueOf(d) { return d.get('waitQueue', []); }
+  function queueCanBorrow(d,uid) {
+    let q = queueOf(d);
+    return q is list && (q.size() == 0 || q[0] == uid);
+  }
+  function queueLoanTransition() {
+    let q = queueOf(resource.data);
+    let next = queueOf(request.resource.data);
+    let uid = request.resource.data.loan.borrowerId;
+    return queueCanBorrow(resource.data,uid) && next is list &&
+      next == q.removeAll([uid]) &&
+      request.resource.data.get('returnRequest',null) == null;
+  }
+  function queueChangeAllowed() {
+    let q = queueOf(resource.data);
+    let next = queueOf(request.resource.data);
+    let uid = request.auth.uid;
+    return member() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['waitQueue']) &&
+      q is list && next is list && next.size() <= 50 &&
+      (
+       (resource.data.ownerId != uid && resource.data.get('loan',{} ) != null
+         && resource.data.get('loan',{}).get('borrowerId','') != uid && !(uid in q) && next == q.concat([uid])) ||
+       (resource.data.ownerId != uid && resource.data.get('loan',null) == null
+         && !(uid in q) && next == q.concat([uid])) ||
+       (uid in q && next == q.removeAll([uid])) ||
+       (resource.data.ownerId == uid && q.size() > 0 && next == q.removeAll([q[0]]))
+      );
+  }
+  function returnRequestAllowed() {
+    let l = resource.data.get('loan',null);
+    let rr = request.resource.data.get('returnRequest',null);
+    return member() && l is map && l.borrowerId == request.auth.uid &&
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['returnRequest']) &&
+      (rr == null || (rr is map && rr.keys().hasOnly(['uid','createdAt']) &&
+        rr.keys().hasAll(['uid','createdAt']) && rr.uid == request.auth.uid && rr.createdAt == request.time));
+  }
+  function ownerLoanTransition() {
+    let old = resource.data.get('loan',null);
+    let l = request.resource.data.get('loan',null);
+    return member() && resource.data.ownerId == request.auth.uid &&
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['loan','available','returnRequest','waitQueue']) &&
+      request.resource.data.get('returnRequest',null) == null &&
+      request.resource.data.get('available',true) is bool &&
+      (
+        (old is map && l == null && queueOf(resource.data) == queueOf(request.resource.data)) ||
+        (old == null && l is map && resource.data.get('available',true) == true &&
+          request.resource.data.get('available',true) == true &&
+          l.keys().hasOnly(['borrower','borrowerId','start','due']) &&
+          l.keys().hasAll(['borrower','borrowerId','start','due']) &&
+          l.borrowerId is string && l.borrowerId.size() > 0 && l.borrowerId.size() <= 128 &&
+          l.borrowerId != request.auth.uid && extraMember(l.borrowerId) &&
+          l.borrower is string && l.borrower.size() > 0 && l.borrower.size() <= 80 &&
+          l.start is string && l.due is string && l.due >= l.start && queueLoanTransition())
+      );
+  }
   function requestLoanAllowed(id) {
     let l = request.resource.data.loan;
     let path = /databases/$(database)/documents/tradeRequests/$(l.requestId);
     let before = get(path).data;
     let after = getAfter(path).data;
-    return member() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['loan']) &&
+    return member() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['loan','waitQueue']) && queueLoanTransition() &&
       resource.data.get('loan', null) == null && resource.data.get('available', true) == true &&
       l.keys().hasOnly(['borrower','borrowerId','start','due','requestId']) && l.keys().hasAll(['borrower','borrowerId','start','due','requestId']) &&
       l.borrower is string && l.borrower.size() > 0 && l.borrower.size() <= 80 &&
@@ -96,8 +153,8 @@ service cloud.firestore {
    allow update: if member() && request.resource.data.get('loan',null) is map && request.resource.data.loan.get('requestId','') is string && request.resource.data.loan.get('requestId','') != '' && requestLoanAllowed(id);
    allow read: if member();
    allow create: if member() && request.resource.data.keys().hasOnly(['name','platform','ownerId','ownerName','image','loan','createdAt','available']) && request.resource.data.keys().hasAll(['name','platform','ownerId','ownerName','image','loan','createdAt','available']) && request.resource.data.ownerId == request.auth.uid && request.resource.data.ownerName is string && request.resource.data.ownerName.size()<=120 && request.resource.data.name is string && request.resource.data.name.size()>0 && request.resource.data.name.size()<=120 && request.resource.data.platform is string && request.resource.data.platform.size()<=50 && request.resource.data.image is string && request.resource.data.image.size()<=600000 && request.resource.data.loan == null && request.resource.data.available is bool && request.resource.data.createdAt == request.time;
-   allow update: if admin() || (member() && resource.data.ownerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','platform','image','available']) && request.resource.data.name is string && request.resource.data.name.size()>0 && request.resource.data.name.size()<=120 && request.resource.data.platform is string && request.resource.data.platform.size()<=50 && request.resource.data.image is string && request.resource.data.image.size()<=600000 && request.resource.data.available is bool) || (member() && resource.data.ownerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['loan','available']) && (request.resource.data.loan == null || (request.resource.data.loan is map && request.resource.data.loan.keys().hasOnly(['borrower','borrowerId','start','due']) && request.resource.data.loan.borrowerId is string && request.resource.data.loan.borrowerId.size()>0 && request.resource.data.loan.borrowerId.size()<=128 && request.resource.data.loan.borrower is string && request.resource.data.loan.borrower.size()>0 && request.resource.data.loan.borrower.size()<=80 && request.resource.data.loan.start is string && request.resource.data.loan.due is string && request.resource.data.loan.due >= request.resource.data.loan.start)));
-   allow delete: if admin() || (member() && resource.data.ownerId == request.auth.uid);
+   allow update: if admin() || (member() && resource.data.ownerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','platform','image','available']) && request.resource.data.name is string && request.resource.data.name.size()>0 && request.resource.data.name.size()<=120 && request.resource.data.platform is string && request.resource.data.platform.size()<=50 && request.resource.data.image is string && request.resource.data.image.size()<=600000 && request.resource.data.available is bool) || ownerLoanTransition() || queueChangeAllowed() || returnRequestAllowed();
+   allow delete: if admin() || (member() && resource.data.ownerId == request.auth.uid && resource.data.get('loan',null) == null);
   }
   match /history/{id} {
    allow read: if member();
@@ -148,6 +205,7 @@ service cloud.firestore {
       get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.ownerId == request.resource.data.ownerId &&
       get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.get('available', true) == true &&
       get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.get('loan', null) == null &&
+      queueCanBorrow(get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data,request.auth.uid) &&
       (request.resource.data.kind == 'loan' || (
         request.resource.data.keys().hasAll(['offeredGameId','offeredGameName']) &&
         request.resource.data.offeredGameId is string &&
@@ -156,7 +214,8 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)) &&
         get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.ownerId == request.auth.uid &&
         get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.get('available', true) == true &&
-        get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.get('loan', null) == null
+        get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data.get('loan', null) == null &&
+        queueCanBorrow(get(/databases/$(database)/documents/games/$(request.resource.data.offeredGameId)).data,request.resource.data.ownerId)
       ));
     allow update: if member() &&
       resource.data.ownerId == request.auth.uid &&
