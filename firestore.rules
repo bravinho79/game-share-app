@@ -186,7 +186,7 @@ service cloud.firestore {
 
   // Añadir dentro de match /databases/{database}/documents
   match /tradeRequests/{id} {
-    allow read: if member() && resource.data.ownerId == request.auth.uid;
+    allow read: if admin() || (member() && resource.data.ownerId == request.auth.uid);
     allow read: if member() && resource.data.fromId == request.auth.uid;
     allow create: if member() &&
       request.resource.data.keys().hasOnly(['kind','gameId','gameName','offeredGameId','offeredGameName','ownerId','fromId','fromName','status','createdAt']) &&
@@ -230,7 +230,7 @@ service cloud.firestore {
         (resource.data.kind == 'loan' || (resource.data.kind == 'exchange' &&
           getAfter(/databases/$(database)/documents/games/$(resource.data.offeredGameId)).data.loan.requestId == id &&
           getAfter(/databases/$(database)/documents/games/$(resource.data.offeredGameId)).data.loan.borrowerId == resource.data.ownerId))));
-    allow delete: if false;
+    allow delete: if admin();
   }
 
   // Personal data is only accessible to its own member.
